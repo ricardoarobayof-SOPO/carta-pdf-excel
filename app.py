@@ -279,64 +279,96 @@ def main():
             st.error("Contraseña incorrecta.")
         st.stop()
 
+    res = st.session_state.get("res")
+    if res:
+        show_results(res)
+        st.divider()
+        st.subheader("Procesar otra carta")
+
     f = st.file_uploader("PDF de la carta", type=["pdf"])
     if f and st.button("Procesar carta", type="primary"):
         try:
-            pages = render_pages(f.getvalue())
+            process(f)
+        except Exception as e:  # nunca fallar en silencio
+            st.error("Ocurrió un error inesperado. Copia este mensaje y envíalo para revisarlo:")
+            st.exception(e)
+            st.stop()
+        st.rerun()  # vuelve a dibujar la página con el resultado arriba
+
+
+def process(f):
+    try:
+        pages = render_pages(f.getvalue())
+    except Exception as e:
+        st.error(f"No se pudo abrir el PDF: {e}")
+        st.stop()
+    if not pages:
+        st.error("El PDF no tiene páginas.")
+        st.stop()
+    if len(pages) > MAX_PAGES:
+        st.error(f"El PDF tiene {len(pages)} páginas; el máximo es {MAX_PAGES}.")
+        st.stop()
+    client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(timeout=180_000))
+    info = st.empty()
+    acc = {"cats": {}, "groups": {}, "prods": []}
+    bar, fails = st.progress(0.0, "Empezando…"), []
+    fname = "Menu " + re.sub(r"\.pdf$", "", f.name, flags=re.I) + ".xlsx"
+    cols = st.columns(min(len(pages), 6))
+    for i, pg in enumerate(pages):
+        if i:
+            bar.progress(i / len(pages), f"Esperando {SECONDS_BETWEEN:.0f} s por el límite gratuito…")
+            time.sleep(SECONDS_BETWEEN)
+        bar.progress(i / len(pages), f"Gemini está leyendo la página {i + 1} de {len(pages)}…")
+        known = {"cats": [f"{c['parent']} > {c['name']}" if c["parent"] else c["name"] for c in acc["cats"].values()],
+                 "groups": list(acc["groups"])}
+        before = len(acc["prods"])
+        stop = False
+        try:
+            merge(acc, read_page(client, pg, i + 1, len(pages), known, info.info))
+            mark = f"✅ {len(acc['prods']) - before} productos"
+        except errors.ClientError as e:
+            if e.code in (400, 401, 403) and "key" in str(e).lower():
+                st.error(f"La clave de Gemini no es válida o no tiene permiso: {e}")
+                st.stop()
+            fails.append(f"Página {i + 1}: {e}")
+            mark = "❌ error"
+        except QuotaExhausted as e:
+            fails.append(f"Página {i + 1}: {e}")
+            mark, stop = "❌ sin cupo", True
         except Exception as e:
-            st.error(f"No se pudo abrir el PDF: {e}")
-            st.stop()
-        if len(pages) > MAX_PAGES:
-            st.error(f"El PDF tiene {len(pages)} páginas; el máximo es {MAX_PAGES}.")
-            st.stop()
-        client = genai.Client(api_key=API_KEY)
-        info = st.empty()
-        acc = {"cats": {}, "groups": {}, "prods": []}
-        bar, fails = st.progress(0.0, "Empezando…"), []
-        cols = st.columns(min(len(pages), 6) or 1)
-        for i, pg in enumerate(pages):
-            if i:
-                bar.progress(i / len(pages), f"Esperando {SECONDS_BETWEEN:.0f} s por el límite gratuito…")
-                time.sleep(SECONDS_BETWEEN)
-            bar.progress(i / len(pages), f"Gemini está leyendo la página {i + 1} de {len(pages)}…")
-            known = {"cats": [f"{c['parent']} > {c['name']}" if c["parent"] else c["name"] for c in acc["cats"].values()],
-                     "groups": list(acc["groups"])}
-            try:
-                merge(acc, read_page(client, pg, i + 1, len(pages), known, info.info))
-                mark = "✅"
-            except errors.ClientError as e:
-                if e.code in (400, 401, 403) and "key" in str(e).lower():
-                    st.error(f"La clave de Gemini no es válida o no tiene permiso: {e}")
-                    st.stop()
-                fails.append(f"Página {i + 1}: {e}")
-                mark = "❌"
-            except QuotaExhausted as e:
-                st.error(str(e))
-                fails.append(f"Página {i + 1}: {e}")
-                mark = "❌"
-                break
-            except Exception as e:
-                fails.append(f"Página {i + 1}: {e}")
-                mark = "❌"
-            cols[i % len(cols)].image(pg["jpg"], caption=f"{mark} Pág. {i + 1}", width=110)
-        bar.progress(1.0, "Listo")
-        info.empty()
-        for msg in fails:
-            st.warning(msg)
+            fails.append(f"Página {i + 1}: {type(e).__name__}: {e}")
+            mark = "❌ error"
+        cols[i % len(cols)].image(pg["jpg"], caption=f"Pág. {i + 1} · {mark}", width=110)
+        # se guarda después de cada página: si algo se corta, lo leído no se pierde
         st.session_state.res = build(acc)
-        st.session_state.fname = "Menu " + re.sub(r"\.pdf$", "", f.name, flags=re.I) + ".xlsx"
+        st.session_state.fname = fname
+        st.session_state.fails = fails
+        st.session_state.model_used = st.session_state.get("model", FALLBACK_MODELS[0])
+        if stop:
+            break
+    bar.progress(1.0, "Listo")
+    info.empty()
 
-    res = st.session_state.get("res")
-    if res:
-        counts = [len(res["jp"]) - 1, len(res["pr"]) - 2, len(res["je"]) - 1, len(res["ex"])]
-        for c, (_, _, label), n in zip(st.columns(4), SHEETS, counts):
-            c.metric(label, n)
-        st.download_button("Descargar Excel", to_xlsx(res), file_name=st.session_state.fname, type="primary",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        for tab, (_, k, _) in zip(st.tabs([s[2] for s in SHEETS]), SHEETS):
-            tab.dataframe([dict(zip([h or "" for h in HEAD[k]], r)) for r in res[k]], use_container_width=True)
-        st.caption("Revisa precios y nombres antes de cargar el archivo: Gemini puede equivocarse con letra pequeña.")
 
+def show_results(res):
+    n_prod = len(res["pr"]) - 2
+    for msg in st.session_state.get("fails", []):
+        st.warning(msg)
+    if n_prod == 0:
+        st.error("Gemini no encontró productos en la carta. Revisa los avisos de arriba; si no hay ninguno, "
+                 "envía el PDF para revisarlo.")
+    else:
+        st.success(f"Listo: {n_prod} productos encontrados en {st.session_state.get('fname', 'la carta')[5:-5]}.")
+    st.download_button("⬇️ Descargar Excel", to_xlsx(res), file_name=st.session_state.get("fname", "Menu.xlsx"),
+                       type="primary", width='stretch',
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    counts = [len(res["jp"]) - 1, n_prod, len(res["je"]) - 1, len(res["ex"])]
+    for c, (_, _, label), n in zip(st.columns(4), SHEETS, counts):
+        c.metric(label, n)
+    for tab, (_, k, _) in zip(st.tabs([s[2] for s in SHEETS]), SHEETS):
+        tab.dataframe([dict(zip([h or "" for h in HEAD[k]], r)) for r in res[k]], width='stretch')
+    st.caption(f"Modelo: {st.session_state.get('model_used', MODEL)}. Revisa precios y nombres antes de cargar "
+               "el archivo: Gemini puede equivocarse con letra pequeña.")
 
 if __name__ == "__main__":
     main()
